@@ -2,8 +2,8 @@
 const http = require("http");
 const pino = require("pino");
 
-const NUMERO_BOT = "258871199047";
-const ADMIN_NUMEROS = ["258871199047"];
+const NUMERO_BOT = "+258 871 199 047";
+const ADMIN_NUMEROS = ["+258 871 199 047"];
 
 const PORT = process.env.PORT || 3000;
 
