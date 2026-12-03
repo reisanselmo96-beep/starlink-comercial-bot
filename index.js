@@ -5,12 +5,8 @@ const QRCode = require("qrcode");
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require("@whiskeysockets/baileys");
 
 // ===== CONFIGURAÇÃO =====
-// Número do bot FIXO no código (Moçambique: 258 + 9 dígitos). Não depende do Render.
-const NUMERO_BOT = "258871199047";
-const norm = n => { n = String(n).replace(/\D/g, "").replace(/^00/, ""); if (n.length === 10 && n[0] === "0") n = n.slice(1); return n.length === 9 ? "258" + n : n; };
-if (!/^258\d{9}$/.test(NUMERO_BOT)) { console.error("Número do bot inválido:", NUMERO_BOT); process.exit(1); }
-console.log("Número do bot:", NUMERO_BOT);
-const ADMIN_NUMEROS = (process.env.ADMIN_NUMEROS || NUMERO_BOT).split(",").map(norm).filter(Boolean);
+const NUMERO_BOT = process.env.NUMERO_BOT || "258871199047";
+const ADMIN_NUMEROS = (process.env.ADMIN_NUMEROS || NUMERO_BOT).split(",").map(n => n.replace(/\D/g, "")).filter(Boolean);
 const AUTH_DIR = process.env.AUTH_DIR || "./auth_info";
 const PORT = Number(process.env.PORT || 3000);
 const SETUP_KEY = process.env.SETUP_KEY || "";
