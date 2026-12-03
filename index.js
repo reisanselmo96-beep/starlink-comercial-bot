@@ -1,11 +1,16 @@
 const http = require("http");
 const fs = require("fs");
 const pino = require("pino");
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require("@whiskeysockets/baileys");
+const QRCode = require("qrcode");
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require("@whiskeysockets/baileys");
 
 // ===== CONFIGURAÇÃO =====
-const NUMERO_BOT = (process.env.NUMERO_BOT || "258871199047").replace(/\D/g, "");
-const ADMIN_NUMEROS = (process.env.ADMIN_NUMEROS || NUMERO_BOT).split(",").map(n => n.replace(/\D/g, "")).filter(Boolean);
+// Número do bot FIXO no código (Moçambique: 258 + 9 dígitos). Não depende do Render.
+const NUMERO_BOT = "258871199047";
+const norm = n => { n = String(n).replace(/\D/g, "").replace(/^00/, ""); if (n.length === 10 && n[0] === "0") n = n.slice(1); return n.length === 9 ? "258" + n : n; };
+if (!/^258\d{9}$/.test(NUMERO_BOT)) { console.error("Número do bot inválido:", NUMERO_BOT); process.exit(1); }
+console.log("Número do bot:", NUMERO_BOT);
+const ADMIN_NUMEROS = (process.env.ADMIN_NUMEROS || NUMERO_BOT).split(",").map(norm).filter(Boolean);
 const AUTH_DIR = process.env.AUTH_DIR || "./auth_info";
 const PORT = Number(process.env.PORT || 3000);
 const SETUP_KEY = process.env.SETUP_KEY || "";
@@ -60,15 +65,18 @@ const PAGAMENTO = `╭┉━─━┈─━┈━─━─━━┉⟐
 ╰┉━─━┈─━┈━─━─━━┉⟐`;
 
 const processadas = new Set();
-let estado = "a iniciar", codigoAtual = "", codigoEm = 0;
+let estado = "a iniciar", codigoAtual = "", codigoEm = 0, qrAtual = "";
+const USAR_CODIGO = process.env.USAR_QR !== "1"; // por defeito usa CÓDIGO; USAR_QR=1 usa QR
 
 // ===== SERVIDOR (Render) =====
-http.createServer((req, res) => {
+http.createServer(async (req, res) => {
   const u = new URL(req.url, "http://x");
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   if (u.pathname === "/codigo" && SETUP_KEY && u.searchParams.get("k") === SETUP_KEY) {
-    const ok = codigoAtual && Date.now() - codigoEm < 120000;
-    return res.end(`<meta http-equiv="refresh" content="5"><meta name="viewport" content="width=device-width"><body style="font:22px system-ui;text-align:center;padding:30px"><p>Estado: <b>${estado}</b></p><p>${ok ? "Código:<br><b style='font-size:44px'>" + codigoAtual + "</b>" : "Sem código ativo."}</p>`);
+    let corpo = "Sem QR nem código ativo.";
+    if (qrAtual) { try { corpo = `Abre esta página noutro aparelho e lê o QR no WhatsApp:<br><img style="width:80%;max-width:360px;background:#fff" src="${await QRCode.toDataURL(qrAtual, { margin: 2, width: 400 })}">`; } catch {} }
+    else if (codigoAtual && Date.now() - codigoEm < 120000) corpo = "Código gerado para o número <b>" + NUMERO_BOT + "</b>:<br><b style='font-size:44px'>" + codigoAtual + "</b>";
+    return res.end(`<meta http-equiv="refresh" content="4"><meta name="viewport" content="width=device-width"><body style="font:20px system-ui;text-align:center;padding:20px"><p>Estado: <b>${estado}</b></p><p>${corpo}</p>`);
   }
   res.end("STARLINK COMERCIAL - BOT ONLINE");
 }).listen(PORT, "0.0.0.0", () => console.log("Servidor ativo na porta " + PORT));
@@ -294,20 +302,22 @@ function agendar(ms) { if (agendado) return; agendado = true; setTimeout(() => {
 
 async function iniciarBot() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const sock = makeWASocket({ auth: state, logger: pino({ level: "silent" }), printQRInTerminal: false, browser: ["Ubuntu", "Chrome", "22.04.4"], markOnlineOnConnect: false, syncFullHistory: false });
+  let version; try { ({ version } = await fetchLatestBaileysVersion()); } catch {}
+  const sock = makeWASocket({ version, auth: state, logger: pino({ level: "silent" }), printQRInTerminal: false, browser: ["Ubuntu", "Chrome", "22.04.4"], markOnlineOnConnect: false, syncFullHistory: false });
   socketAtual = sock;
   sock.ev.on("creds.update", saveCreds);
 
   sock.ev.on("connection.update", async u => {
     if (socketAtual !== sock) return;
     const { connection, lastDisconnect, qr } = u;
-    if (qr && !state.creds.registered && Date.now() - codigoEm > 90000) {
+    if (qr && !state.creds.registered && !USAR_CODIGO) { qrAtual = qr; if (!USAR_CODIGO) estado = "à espera do QR"; }
+    if (USAR_CODIGO && qr && !state.creds.registered && Date.now() - codigoEm > 90000) {
       codigoEm = Date.now();
       try { const c = await sock.requestPairingCode(NUMERO_BOT); codigoAtual = c.match(/.{1,4}/g).join("-"); estado = "à espera do código"; console.log("CÓDIGO DE LIGAÇÃO:", codigoAtual); }
       catch (e) { codigoEm = 0; console.error("Erro no código:", e.message); }
     }
     if (connection === "connecting") estado = "a ligar";
-    if (connection === "open") { estado = "ligado ✅"; codigoAtual = ""; console.log("✅ WHATSAPP ASSOCIADO! Bot online."); }
+    if (connection === "open") { estado = "ligado ✅"; codigoAtual = ""; qrAtual = ""; console.log("✅ WHATSAPP ASSOCIADO! Bot online."); }
     if (connection === "close") {
       const code = lastDisconnect?.error?.output?.statusCode;
       estado = "desligado (" + code + ")"; console.log("Ligação encerrada:", code); socketAtual = null;
@@ -330,4 +340,4 @@ async function iniciarBot() {
 }
 
 iniciarBot().catch(e => { console.error("Erro ao iniciar:", e.message); agendar(10000); });
-          
+    
