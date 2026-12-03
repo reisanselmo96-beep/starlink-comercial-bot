@@ -1,0 +1,14 @@
+{
+  "name": "starlink-comercial-bot",
+  "version": "1.0.0",
+  "description": "Bot WhatsApp da STARLINK COMERCIAL",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "latest",
+    "pino": "latest",
+    "qrcode-terminal": "latest"
+  }
+}
