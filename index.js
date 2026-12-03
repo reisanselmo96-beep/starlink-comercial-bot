@@ -2,41 +2,75 @@
 const http = require("http");
 const pino = require("pino");
 
-const NUMERO_BOT = "+258 871 199 047";
-const ADMIN_NUMEROS = ["+258 871 199 047"];
+const NUMERO_BOT = "258871199047";
+const ADMIN_NUMEROS = ["258871199047"];
 
 const PORT = process.env.PORT || 3000;
 
 const PRECOS = [
-  [10, 370],
-  [15, 570],
-  [20, 750],
-  [25, 1024],
-  [30, 1150],
-  [35, 1300],
-  [40, 1600],
-  [45, 1800],
-  [50, 2048],
-  [55, 2150],
-  [60, 2350],
-  [65, 2580],
+  [10, 370], [15, 570], [20, 750],
+  [25, 1024], [30, 1150], [35, 1300],
+  [40, 1600], [45, 1800], [50, 2048],
+  [55, 2150], [60, 2350], [65, 2580],
   [70, 2780]
 ];
 
-const servidor = http.createServer((req, res) => {
-  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end("STARLINK COMERCIAL - Bot ativo!");
+const httpServer = http.createServer((req, res) => {
+  res.writeHead(200, {
+    "Content-Type": "text/plain; charset=utf-8"
+  });
+  res.end("STARLINK COMERCIAL - Servidor ativo!");
 });
 
-servidor.listen(PORT, () => {
-  console.log(`Servidor STARLINK ativo na porta ${PORT}`);
+httpServer.listen(PORT, () => {
+  console.log("Servidor STARLINK ativo na porta " + PORT);
 });
 
-const esperar = ms => new Promise(resolve => setTimeout(resolve, ms));
+const esperar = ms =>
+  new Promise(resolve => setTimeout(resolve, ms));
+
+let socketAtual = null;
+let iniciarEmCurso = false;
+let reconexaoAgendada = false;
+
+function numeroJid(jid) {
+  return String(jid || "")
+    .split("@")[0]
+    .split(":")[0]
+    .replace(/\D/g, "");
+}
+
+function criarTabela() {
+  let mensagem = "*🌐 STARLINK COMERCIAL*\n";
+  mensagem += "*📋 TABELA DE PREÇOS*\n\n";
+
+  for (const [valor, mb] of PRECOS) {
+    mensagem += `💰 ${valor} MT = ${mb} MB\n`;
+  }
+
+  mensagem += "\n📲 Escolha o pacote desejado.";
+  mensagem += "\n⭐ STARLINK COMERCIAL";
+
+  return mensagem;
+}
+
+function criarPagamento() {
+  return (
+    "*💳 PAGAMENTOS - STARLINK COMERCIAL*\n\n" +
+    "*M-Pesa:*\n" +
+    "Número: 841281459\n" +
+    "Nome: Linda\n\n" +
+    "*E-Mola:*\n" +
+    "Número: 871199047\n" +
+    "Nome: Francisco\n\n" +
+    "📌 Depois de pagar, envie o comprovativo e o número de destino.\n" +
+    "⚠️ O pagamento será confirmado após verificação do administrador.\n\n" +
+    "_Assinado por STARLINK COMERCIAL_"
+  );
+}
 
 function extrairTexto(msg) {
   let conteudo = msg.message;
-
   if (!conteudo) return "";
 
   conteudo =
@@ -54,52 +88,19 @@ function extrairTexto(msg) {
   ).trim();
 }
 
-function numeroJid(jid) {
-  return (jid || "").split("@")[0].split(":")[0];
-}
-
-function formatarTabela() {
-  let texto = "*🌐 STARLINK COMERCIAL*\n";
-  texto += "*TABELA DE PREÇOS*\n\n";
-
-  for (const [valor, mb] of PRECOS) {
-    texto += `💰 ${valor} MT  =  ${mb} MB\n`;
-  }
-
-  texto += "\n📲 Escolha o pacote desejado.";
-  texto += "\n⭐ Qualidade e confiança!";
-
-  return texto;
-}
-
-function mensagemPagamento() {
-  return (
-    "*💳 PAGAMENTOS - STARLINK COMERCIAL*\n\n" +
-    "*M-Pesa:*\n" +
-    "Número: 841281459\n" +
-    "Nome: Linda\n\n" +
-    "*E-Mola:*\n" +
-    "Número: 871199047\n" +
-    "Nome: Francisco\n\n" +
-    "📌 Depois de pagar, envie o comprovativo e o número de destino.\n" +
-    "⚠️ O pagamento será confirmado após verificação pelo administrador.\n\n" +
-    "_Assinado por STARLINK COMERCIAL_"
-  );
-}
-
-let socketAtual = null;
-let aIniciar = false;
-let tentativa = 0;
-
 async function iniciarBot() {
-  if (aIniciar) return;
-  aIniciar = true;
+  if (iniciarEmCurso) return;
+
+  iniciarEmCurso = true;
 
   try {
     const baileys = await import("@whiskeysockets/baileys");
 
     const makeWASocket = baileys.default;
-    const { useMultiFileAuthState, DisconnectReason } = baileys;
+    const {
+      useMultiFileAuthState,
+      DisconnectReason
+    } = baileys;
 
     const { state, saveCreds } =
       await useMultiFileAuthState("./auth_info");
@@ -115,9 +116,39 @@ async function iniciarBot() {
 
     socketAtual = sock;
 
-    let codigoPedido = false;
+    let codigoSolicitado = false;
 
     sock.ev.on("creds.update", saveCreds);
+
+    // Gerar código de associação
+    if (!state.creds.registered) {
+      setTimeout(async () => {
+        try {
+          if (socketAtual !== sock) return;
+          if (state.creds.registered) return;
+          if (codigoSolicitado) return;
+
+          codigoSolicitado = true;
+
+          console.log("A preparar associação do WhatsApp...");
+
+          const codigo =
+            await sock.requestPairingCode(NUMERO_BOT);
+
+          console.log("--------------------------------");
+          console.log("CÓDIGO DE LIGAÇÃO:", codigo);
+          console.log("Introduza-o imediatamente no WhatsApp.");
+          console.log("--------------------------------");
+
+        } catch (erro) {
+          codigoSolicitado = false;
+          console.error(
+            "Erro ao gerar código:",
+            erro.message
+          );
+        }
+      }, 5000);
+    }
 
     sock.ev.on("connection.update", async update => {
       const { connection, lastDisconnect } = update;
@@ -127,34 +158,8 @@ async function iniciarBot() {
       }
 
       if (connection === "open") {
-        tentativa = 0;
-        console.log("✅ WHATSAPP LIGADO COM SUCESSO!");
-      }
-
-      if (
-        connection === "connecting" &&
-        !state.creds.registered &&
-        !codigoPedido
-      ) {
-        codigoPedido = true;
-
-        try {
-          await esperar(5000);
-
-          if (socketAtual !== sock) return;
-
-          if (!sock.user && !state.creds.registered) {
-            const codigo = await sock.requestPairingCode(NUMERO_BOT);
-
-            console.log("--------------------------------");
-            console.log("CÓDIGO DE LIGAÇÃO:", codigo);
-            console.log("Introduza o código no WhatsApp Business.");
-            console.log("--------------------------------");
-          }
-        } catch (erro) {
-          codigoPedido = false;
-          console.error("Erro ao pedir código:", erro.message);
-        }
+        console.log("✅ WHATSAPP ASSOCIADO COM SUCESSO!");
+        console.log("🤖 STARLINK COMERCIAL está online.");
       }
 
       if (connection === "close") {
@@ -163,28 +168,29 @@ async function iniciarBot() {
 
         console.log("Ligação encerrada. Estado:", estado);
 
+        socketAtual = null;
+
         if (estado === DisconnectReason.loggedOut) {
           console.log(
             "Sessão terminada. É necessário associar novamente."
           );
-          socketAtual = null;
           return;
         }
 
-        tentativa++;
-        const atraso = Math.min(5000 * tentativa, 30000);
+        if (!reconexaoAgendada) {
+          reconexaoAgendada = true;
 
-        console.log(`Nova tentativa em ${atraso / 1000} segundos...`);
+          console.log("Nova tentativa em 10 segundos...");
 
-        await esperar(atraso);
-
-        if (socketAtual === sock) {
-          socketAtual = null;
-          iniciarBot();
+          setTimeout(() => {
+            reconexaoAgendada = false;
+            iniciarBot();
+          }, 10000);
         }
       }
     });
 
+    // Receber mensagens
     sock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (type !== "notify") return;
 
@@ -195,27 +201,32 @@ async function iniciarBot() {
           const jid = msg.key.remoteJid;
           if (!jid || jid === "status@broadcast") continue;
 
-          const texto = extrairTexto(msg).trim();
+          const texto = extrairTexto(msg);
           if (!texto) continue;
 
-          const comando = texto.toLowerCase();
+          const comando = texto.toLowerCase().trim();
           const grupo = jid.endsWith("@g.us");
 
           if (comando === "tabela") {
             await sock.sendMessage(jid, {
-              text: formatarTabela()
+              text: criarTabela()
             });
             continue;
           }
 
           if (comando === "pagamento") {
             await sock.sendMessage(jid, {
-              text: mensagemPagamento()
+              text: criarPagamento()
             });
             continue;
           }
 
           if (!grupo) continue;
+
+          if (
+            !comando.startsWith(".ban") &&
+            !comando.startsWith(".grupo")
+          ) continue;
 
           const remetente =
             msg.key.participant ||
@@ -229,27 +240,29 @@ async function iniciarBot() {
             p.phoneNumber === remetente
           );
 
-          const numero = numeroJid(remetente);
+          const numeroAdmin = numeroJid(
+            participante?.phoneNumber || remetente
+          );
 
-          const administrador =
-            ADMIN_NUMEROS.includes(numero) ||
-            participante?.admin === "admin" ||
-            participante?.admin === "superadmin";
+          const eAdminAutorizado =
+            ADMIN_NUMEROS.includes(numeroAdmin) &&
+            (
+              participante?.admin === "admin" ||
+              participante?.admin === "superadmin"
+            );
 
-          if (!administrador) {
-            if (
-              comando.startsWith(".ban") ||
-              comando.startsWith(".grupo")
-            ) {
-              await sock.sendMessage(jid, {
-                text: "⛔ Apenas administradores podem usar este comando."
-              });
-            }
+          if (!eAdminAutorizado) {
+            await sock.sendMessage(jid, {
+              text: "⛔ Apenas o administrador autorizado pode usar este comando."
+            });
             continue;
           }
 
           if (comando === ".grupo f") {
-            await sock.groupSettingUpdate(jid, "announcement");
+            await sock.groupSettingUpdate(
+              jid,
+              "announcement"
+            );
 
             await sock.sendMessage(jid, {
               text: "🔒 Grupo fechado. Apenas administradores podem enviar mensagens."
@@ -258,7 +271,10 @@ async function iniciarBot() {
           }
 
           if (comando === ".grupo a") {
-            await sock.groupSettingUpdate(jid, "not_announcement");
+            await sock.groupSettingUpdate(
+              jid,
+              "not_announcement"
+            );
 
             await sock.sendMessage(jid, {
               text: "🔓 Grupo aberto. Todos os membros podem enviar mensagens."
@@ -268,7 +284,7 @@ async function iniciarBot() {
 
           if (comando === ".ban") {
             const contexto =
-              msg.message?.extendedTextMessage?.contextInfo;
+              msg.message.extendedTextMessage?.contextInfo;
 
             const alvo =
               contexto?.participant ||
@@ -276,16 +292,7 @@ async function iniciarBot() {
 
             if (!alvo) {
               await sock.sendMessage(jid, {
-                text: "⚠️ Responde à mensagem do membro que desejas remover com .ban"
-              });
-              continue;
-            }
-
-            const botNumero = numeroJid(sock.user?.id);
-
-            if (numeroJid(alvo) === botNumero) {
-              await sock.sendMessage(jid, {
-                text: "Não posso remover a minha própria conta."
+                text: "⚠️ Responde à mensagem do membro com .ban"
               });
               continue;
             }
@@ -300,22 +307,29 @@ async function iniciarBot() {
               text: "🚫 Membro removido do grupo."
             });
           }
+
         } catch (erro) {
-          console.error("Erro ao processar mensagem:", erro.message);
+          console.error(
+            "Erro ao processar mensagem:",
+            erro.message
+          );
         }
       }
     });
 
     console.log("Bot STARLINK iniciado.");
-  } catch (erro) {
-    console.error("Erro ao iniciar o bot:", erro.message);
 
-    await esperar(10000);
-    iniciarBot();
+  } catch (erro) {
+    console.error("Erro ao iniciar:", erro.message);
+
+    setTimeout(() => {
+      iniciarBot();
+    }, 10000);
+
   } finally {
-    aIniciar = false;
+    iniciarEmCurso = false;
   }
 }
 
 iniciarBot();
-    
+              
