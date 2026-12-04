@@ -158,19 +158,19 @@ async function receberComprovativo(msg, jid, numeroCliente, texto) {
     throw e;
   }
   await sock.sendMessage(jid, { text: `✅ Comprovante detectado com sucesso 🇲🇿\n\n🔑 Chave: ${referencia}\n🗂️ Valor: ${valor ? valor + " MT" : "a confirmar"}\n🔖 Nome do destinatário: ${dest.nome}\n☎️ Destinatário: ${dest.numero || "—"}\n⏰ Recebido em: ${new Date().toLocaleString("pt-PT", { timeZone: "Africa/Maputo" })}\n🧿 Número a receber: ${numeroCliente}\n\n🙏🏽 Obrigado por enviar o comprovativo.` });
-  const aviso = `🔔 *NOVO COMPROVATIVO*\n\nCliente: ${numeroCliente}\nMétodo: ${metodo}\nValor identificado: ${formatarMT(valor)}\nReferência: ${referencia}\n\nConfirma o recebimento real e responde ao comprovativo com:\n.compra 2gb`;
+  const aviso = `🔔 *NOVO COMPROVATIVO*\n\nCliente: ${numeroCliente}\nMétodo: ${metodo}\nValor identificado: ${formatarMT(valor)}\nReferência: ${referencia}\n\nConfirma o recebimento real e responde a esta mensagem com:\n.compra 2gb\nou escreve: .compra 2gb ${referencia}`;
   for (const a of ADMIN_NUMEROS) {
     const aj = `${a}@s.whatsapp.net`;
     if (aj !== jid) await sock.sendMessage(aj, { text: aviso }).catch(() => {});
   }
 }
 
-async function aprovarCompra(msg, jid, numeroAdmin, mb) {
-  const ctx = contextoDe(msg);
-  if (!ctx || !ctx.quotedMessage) return void (await sock.sendMessage(jid, { text: "❌ Responde diretamente à mensagem do comprovativo com .compra 2gb" }));
+async function aprovarCompra(msg, jid, numeroAdmin, mb, refIndicada = "") {
+  const ctx = contextoDe(msg) || {};
+  if (!refIndicada && !ctx.quotedMessage) return void (await sock.sendMessage(jid, { text: "❌ Responde ao comprovativo (ou à notificação) com .compra 2gb\nou usa .compra 2gb REFERENCIA" }));
   const numeroCliente = jidNumero(ctx.participant || jid);
-  let pagamento = await procurarPagamento(referenciaComprovativo(textoCitado(ctx.quotedMessage), numeroCliente, ctx.stanzaId));
-  if (!pagamento) {
+  let pagamento = await procurarPagamento(refIndicada ? refIndicada.toUpperCase() : referenciaComprovativo(textoCitado(ctx.quotedMessage), numeroCliente, ctx.stanzaId));
+  if (!pagamento && !refIndicada) {
     pagamento = (await supabase("pagamentos", { query: `?numero_cliente=eq.${encodeURIComponent(numeroCliente)}&estado=eq.pendente&select=*&order=id.desc&limit=1` }))[0] || null;
   }
   if (!pagamento) return void (await sock.sendMessage(jid, { text: "❌ Não encontrei um comprovativo pendente deste cliente." }));
@@ -227,7 +227,7 @@ async function executarAdmin(msg, jid, numero, texto) {
   if (cmd === ".compra" || cmd === ".comprar") {
     const mb = converterQuantidade(partes[1]);
     if (!mb) return void (await say("Usa, por exemplo: .compra 2gb ou .compra 400mb"));
-    return void (await aprovarCompra(msg, jid, numero, mb));
+    return void (await aprovarCompra(msg, jid, numero, mb, partes[2] || ""));
   }
 
   if (cmd === ".clientes") {
@@ -258,7 +258,7 @@ async function processar(msg) {
   if (!jid || jid === "status@broadcast") return;
   const fromMe = Boolean(msg.key.fromMe);
   const texto = extrairTexto(msg);
-  const numero = fromMe ? NUMERO_BOT : jidNumero(msg.key.participant || jid);
+  const numero = fromMe ? NUMERO_BOT : jidNumero(msg.key.participantAlt || msg.key.participant || (jid.endsWith("@lid") ? msg.key.remoteJidAlt : "") || jid);
   const cmd = texto.trim().toLowerCase();
 
   if (cmd === "tabela") return void (await sock.sendMessage(jid, { text: TABELA }));
@@ -319,4 +319,4 @@ async function iniciar() {
 }
 
 iniciar().catch(e => { console.error("Erro ao iniciar:", e.message); reiniciar(10000); });
-          
+                                                                                                                                                                                                                                                      
