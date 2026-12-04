@@ -1,345 +1,791 @@
+
 const http = require("http");
 const fs = require("fs");
-const crypto = require("crypto");
+const path = require("path");
 const pino = require("pino");
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require("@whiskeysockets/baileys");
 
-// ===== 1. CONFIGURAÇÃO =====
-function limparNumero(n) { return String(n || "").replace(/@s\.whatsapp\.net|@lid/g, "").replace(/\D/g, ""); }
-const NUMERO_BOT = limparNumero(process.env.NUMERO_BOT || "258871199047");
-const ADMIN_NUMEROS = (process.env.ADMIN_NUMEROS || NUMERO_BOT).split(",").map(limparNumero).filter(Boolean);
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason
+} = require("@whiskeysockets/baileys");
+
+// ============================================
+// STARLINK COMERCIAL - CONFIGURAÇÕES
+// ============================================
+
+const NUMERO_BOT = (process.env.NUMERO_BOT || "258871199047").replace(/\D/g, "");
+
+const ADMIN_NUMEROS = (
+  process.env.ADMIN_NUMEROS || NUMERO_BOT
+).split(",").map(n => n.replace(/\D/g, "").trim()).filter(Boolean);
+
 const AUTH_DIR = process.env.AUTH_DIR || "./auth_info";
-const PORT = Number(process.env.PORT || 3000);
-const SETUP_KEY = process.env.SETUP_KEY || "";
+
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-const VIP_MB = 5120;
 
-let sock = null, estado = "a iniciar", codigo = "", codigoEm = 0, agendado = false;
-const emProcessamento = new Set();
+const PORT = process.env.PORT || 3000;
 
-// ===== 2. TEXTOS =====
-const TABELA = `𝐒𝐭𝐚𝐫𝐥𝐢𝐧𝐤 𝐂𝐨𝐦𝐞𝐫𝐜𝐢𝐚𝐥
-╭━━━ Internet ━━━╮
+const NOME_EMPRESA = "STARLINK COMERCIAL";
+const ASSINATURA = "Blessed Comercial";
+
+const PREÇOS = [
+  { valor: 10, mb: 370 },
+  { valor: 15, mb: 570 },
+  { valor: 20, mb: 750 },
+  { valor: 25, mb: 1024 },
+  { valor: 30, mb: 1150 },
+  { valor: 35, mb: 1300 },
+  { valor: 40, mb: 1600 },
+  { valor: 45, mb: 1800 },
+  { valor: 50, mb: 2048 },
+  { valor: 55, mb: 2150 },
+  { valor: 60, mb: 2350 },
+  { valor: 65, mb: 2580 },
+  { valor: 70, mb: 2780 }
+];
+
+const logger = pino({ level: "silent" });
+
+let sockAtual = null;
+let codigoAtual = "";
+let ultimaGeracaoCodigo = 0;
+let reconectando = false;
+
+// ============================================
+// SERVIDOR DE ESTADO
+// ============================================
+
+http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+
+  if (req.url === "/codigo") {
+    return res.end(`
+      <h2>STARLINK COMERCIAL</h2>
+      <p>Estado: ${sockAtual ? "Bot iniciado" : "A iniciar"}</p>
+      <h3>Código de associação:</h3>
+      <h1>${codigoAtual || "A aguardar código..."}</h1>
+      <p>Introduz este código no WhatsApp Business em
+      Dispositivos associados → Associar dispositivo →
+      Associar com número de telefone.</p>
+    `);
+  }
+
+  res.end("STARLINK COMERCIAL - Bot ativo");
+}).listen(PORT, "0.0.0.0", () => {
+  console.log("Servidor ativo na porta " + PORT);
+});
+
+// ============================================
+// FUNÇÕES GERAIS
+// ============================================
+
+function normalizarNumero(numero) {
+  return String(numero || "").replace(/\D/g, "");
+}
+
+function formatarData(data = new Date()) {
+  return new Intl.DateTimeFormat("pt-MZ", {
+    timeZone: "Africa/Maputo",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).format(data);
+}
+
+function dataHoje() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Maputo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(new Date());
+}
+
+function extrairTexto(msg) {
+  if (!msg) return "";
+
+  let conteudo = msg.message;
+
+  if (!conteudo) return "";
+
+  conteudo =
+    conteudo.ephemeralMessage?.message ||
+    conteudo.viewOnceMessage?.message ||
+    conteudo.viewOnceMessageV2?.message ||
+    conteudo.documentWithCaptionMessage?.message ||
+    conteudo;
+
+  return (
+    conteudo.conversation ||
+    conteudo.extendedTextMessage?.text ||
+    conteudo.imageMessage?.caption ||
+    conteudo.videoMessage?.caption ||
+    conteudo.documentMessage?.caption ||
+    ""
+  ).trim();
+}
+
+function numeroDoRemetente(msg) {
+  const key = msg.key || {};
+
+  const alternativo = msg.key?.participantAlt;
+  const participante = key.participant;
+
+  const origem = alternativo || participante || key.remoteJid || "";
+
+  return normalizarNumero(origem.split("@")[0].split(":")[0]);
+}
+
+function ehAdmin(numero) {
+  const n = normalizarNumero(numero);
+  return ADMIN_NUMEROS.some(a => a === n);
+}
+
+function obterGrupo(msg) {
+  return String(msg.key?.remoteJid || "").endsWith("@g.us");
+}
+
+function formatarVolume(mb) {
+  if (mb >= 1024) {
+    const gb = mb / 1024;
+    return Number.isInteger(gb) ? `${gb}GB` : `${gb.toFixed(2)}GB`;
+  }
+  return `${mb}MB`;
+}
+
+function encontrarPacote(texto) {
+  const t = String(texto || "").toUpperCase().replace(/\s/g, "");
+
+  const match = t.match(/(\d+(?:[.,]\d+)?)\s*(GB|MB)/);
+
+  if (!match) return null;
+
+  const quantidade = Number(match[1].replace(",", "."));
+  const unidade = match[2];
+
+  const mb = Math.round(unidade === "GB" ? quantidade * 1024 : quantidade);
+
+  if (!mb || mb <= 0) return null;
+
+  return mb;
+}
+
+// ============================================
+// SUPABASE
+// ============================================
+
+async function supabase(tabela, metodo = "GET", dados = null, filtro = "") {
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    throw new Error("Configuração Supabase incompleta.");
+  }
+
+  const opcoes = {
+    method: metodo,
+    headers: {
+      apikey: SUPABASE_KEY,
+      Authorization: `Bearer ${SUPABASE_KEY}`,
+      "Content-Type": "application/json",
+      Prefer: "return=representation"
+    }
+  };
+
+  if (dados) {
+    opcoes.body = JSON.stringify(dados);
+  }
+
+  const resposta = await fetch(
+    `${SUPABASE_URL}/rest/v1/${tabela}${filtro ? "?" + filtro : ""}`,
+    opcoes
+  );
+
+  const texto = await resposta.text();
+
+  if (!resposta.ok) {
+    throw new Error(`Supabase ${resposta.status}: ${texto}`);
+  }
+
+  return texto ? JSON.parse(texto) : [];
+}
+
+// ============================================
+// RESPOSTAS PÚBLICAS
+// ============================================
+
+function textoTabela() {
+  let linhas = PREÇOS.map(p => {
+    return `┃ 💰 ${String(p.valor).padStart(2, " ")} MT  ➜  ${formatarVolume(p.mb)}`;
+  }).join("\n");
+
+  return `╭━━━ Internet ━━━╮
+┃
+┃ 𝐒𝐓𝐀𝐑𝐋𝐈𝐍𝐊 𝐂𝐎𝐌𝐄𝐑𝐂𝐈𝐀𝐋
 ┃
 ┃ ━━━ DIÁRIO • 24H ━━━
-┃ 💰 10MT → 370MB
-┃ 💰 15MT → 570MB
-┃ 💰 20MT → 750MB
-┃ 💰 25MT → 1GB
-┃ 💰 30MT → 1150MB
-┃ 💰 35MT → 1300MB
-┃ 💰 40MT → 1600MB
-┃ 💰 45MT → 1800MB
-┃ 💰 50MT → 2GB
-┃ 💰 55MT → 2150MB
-┃ 💰 60MT → 2350MB
-┃ 💰 65MT → 2580MB
-┃ 💰 70MT → 2780MB
+┃
+${linhas}
 ┃
 ┃ ⚡ ATIVA NA HORA
 ┃ 📞 871199047
-╰━━━━━━━━━━━━━━━╯`;
-
-const PAGAMENTO = `╭┉━─━┈─━┈━─━─━━┉⟐
-┃ ✨ 𝐒𝐓𝐀𝐑𝐋𝐈𝐍𝐊 𝐂𝐎𝐌𝐄𝐑𝐂𝐈𝐀𝐋
-┃ 💳 ᴅᴀᴅᴏs ᴘᴀʀᴀ ᴘᴀɢᴀᴍᴇɴᴛᴏ
-╰┉━─━┈─━┈━─━─━━┉⟐
-
-╭┉━─━┈─━┈━─━─━━┉⟐
-┃ 🔴 ᴍ-ᴘᴇsᴀ: 841281459
-┃ 👤 ᴛɪᴛᴜʟᴀʀ: Linda
 ┃
-┃ 🟡 ᴇ-ᴍᴏʟᴀ: 871199047
-┃ 👤 ᴛɪᴛᴜʟᴀʀ: Francisco
+╰━━━━━━━━━━━━━━╯`;
+}
+
+function textoPagamento() {
+  return `╭━━━ PAGAMENTO ━━━╮
 ┃
-┃ ✅ ᴇɴᴠɪᴀ ᴏ ᴄᴏᴍᴘʀᴏᴠᴀᴛɪᴠᴏ
-┃ ᴀᴘᴏ́s ᴏ ᴘᴀɢᴀᴍᴇɴᴛᴏ.
-╰┉━─━┈─━┈━─━─━━┉⟐
+┃ 💳 FORMAS DE PAGAMENTO
+┃
+┃ 📱 M-PESA
+┃ Número: 841281459
+┃ Titular: LINDA
+┃
+┃ 📱 E-MOLA
+┃ Número: 871199047
+┃ Titular: FRANCISCO
+┃
+┃
+┃ 📩 Depois de pagar, envia
+┃ o comprovativo aqui no grupo.
+┃
+╰━━━━━━━━━━━━━━━━╯
+⭐ STARLINK COMERCIAL`;
+}
 
-╭┉━─━┈─━┈━─━─━━┉⟐
-┃ ❤️ ᴏʙʀɪɢᴀᴅᴏ ᴘᴇʟᴀ ᴄᴏɴғɪᴀɴᴄ̧ᴀ!
-┃ ✍️ ᴀssɪɴᴀᴅᴏ ᴘᴏʀ:
-┃ 𝐒𝐓𝐀𝐑𝐋𝐈𝐍𝐊 𝐂𝐎𝐌𝐄𝐑𝐂𝐈𝐀𝐋
-╰┉━─━┈─━┈━─━─━━┉⟐`;
+// ============================================
+// LEITURA DOS COMPROVATIVOS
+// ============================================
 
-// ===== 3. SERVIDOR / CÓDIGO =====
-http.createServer((req, res) => {
-  const u = new URL(req.url, "http://x");
-  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-  if (u.pathname === "/codigo" && SETUP_KEY && u.searchParams.get("k") === SETUP_KEY) {
-    const ativo = codigo && Date.now() - codigoEm < 180000;
-    return res.end(`<meta http-equiv="refresh" content="4"><meta name="viewport" content="width=device-width"><body style="font:22px system-ui;text-align:center;padding:24px"><p>Número: <b>${NUMERO_BOT}</b></p><p>Estado: <b>${estado}</b></p><p>${ativo ? "Código:<br><b style='font-size:46px'>" + codigo + "</b>" : "Sem código ativo."}</p>`);
+function analisarComprovativo(texto) {
+  const t = String(texto || "").replace(/\r/g, "");
+
+  // M-Pesa
+  const mpesa = t.match(
+    /Confirmado\s+([A-Z0-9]+)\.\s*Transferiste\s+([\d,.]+)\s*MT[\s\S]*?para\s+(\d{9,15})\s*-\s*([^\n]+?)(?:\s+aos|\s+às|$)/i
+  );
+
+  if (mpesa) {
+    return {
+      referencia: mpesa[1].trim(),
+      metodo: "M-Pesa",
+      valor: Number(mpesa[2].replace(",", ".")),
+      numero_destinatario: mpesa[3].trim(),
+      nome_destinatario: mpesa[4].trim()
+    };
   }
-  res.end("STARLINK COMERCIAL - BOT ONLINE");
-}).listen(PORT, "0.0.0.0", () => console.log("Servidor ativo na porta " + PORT));
 
-// ===== 4. FUNÇÕES GERAIS =====
-const jidNumero = j => (j ? limparNumero(String(j).split("@")[0].split(":")[0]) : "");
-const isGrupo = j => Boolean(j && j.endsWith("@g.us"));
-const isAdmin = n => ADMIN_NUMEROS.includes(limparNumero(n));
-const formatarMT = v => `${Number(v || 0).toFixed(2)}MT`;
-const formatarGB = mb => `${Number((Number(mb || 0) / 1024).toFixed(1))}GB`;
-const dataMaputo = () => new Date().toLocaleString("pt-PT", { timeZone: "Africa/Maputo" });
+  // E-Mola
+  const emola = t.match(
+    /ID\s+da\s+transa[cç][aã]o\s+([A-Z0-9.]+)\.\s*Transferiste\s+([\d,.]+)\s*MT[\s\S]*?para\s+conta\s+(\d{9,15})\s*,\s*nome:\s*([^\n]+?)(?:\s+as|\s+às|$)/i
+  );
 
-function extrairTexto(msg) {
-  let m = msg.message || {};
-  m = m.ephemeralMessage?.message || m.viewOnceMessage?.message || m.viewOnceMessageV2?.message || m;
-  return (m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.videoMessage?.caption || m.documentMessage?.caption || "").trim();
-}
-function contextoDe(msg) {
-  const m = msg.message || {};
-  return m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo || m.videoMessage?.contextInfo || m.documentMessage?.contextInfo || null;
-}
-const textoCitado = q => q ? (q.conversation || q.extendedTextMessage?.text || q.imageMessage?.caption || q.videoMessage?.caption || q.documentMessage?.caption || "").trim() : "";
-
-function converterQuantidade(v) {
-  const m = String(v || "").toLowerCase().replace(",", ".").trim().match(/^(\d+(?:\.\d+)?)\s*(gb|g|mb|m)$/);
-  if (!m) return 0;
-  const q = Number(m[1]);
-  if (!Number.isFinite(q) || q <= 0) return 0;
-  return Math.round(m[2] === "gb" || m[2] === "g" ? q * 1024 : q);
-}
-
-// ===== 5. COMPROVATIVOS (M-Pesa DL / e-Mola PP) =====
-function referenciaComprovativo(texto, numero, idMsg = "") {
-  const t = String(texto || "");
-  const r = t.match(/Confirmado\s+([A-Z0-9.]{5,}?)\./i) || t.match(/\b((?:DL|PP)[0-9A-Z.]{5,})\b/i) || t.match(/\b(AUTO-[0-9A-F]{10,})\b/i) ||
-    t.match(/(?:refer[eê]ncia|ref|transa[cç][aã]o)\s*[:#-]?\s*([A-Z0-9.-]{5,})/i);
-  if (r) return r[1].toUpperCase().replace(/\.$/, "");
-  return "AUTO-" + crypto.createHash("sha256").update(`${numero}|${t}|${idMsg}`).digest("hex").slice(0, 24).toUpperCase();
-}
-function extrairValor(texto) {
-  const t = String(texto || "");
-  for (const re of [/Transferiste\s+([\d.,]+)\s*MT/i, /(?:valor|montante|amount)\s*[:=]?\s*(?:MZN|MT)?\s*([\d.,]+)/i, /(?:MZN|MT)\s*([\d.,]+)/i, /([\d.,]+)\s*(?:MZN|MT)\b/i]) {
-    const r = t.match(re);
-    if (r) { const v = Number(r[1].replace(/\s/g, "").replace(",", ".")); if (Number.isFinite(v) && v > 0) return v; }
+  if (emola) {
+    return {
+      referencia: emola[1].trim(),
+      metodo: "E-Mola",
+      valor: Number(emola[2].replace(",", ".")),
+      numero_destinatario: emola[3].trim(),
+      nome_destinatario: emola[4].trim()
+    };
   }
-  return 0;
-}
-function identificarMetodo(texto) {
-  const t = String(texto || "");
-  if (/mpesa|m-pesa|\bDL[0-9A-Z]{5,}/i.test(t)) return "M-Pesa";
-  if (/e-mola|emola|\bPP[0-9A-Z]{5,}/i.test(t)) return "e-Mola";
-  return "Não identificado";
-}
-function identificarDestinatario(texto) {
-  const t = String(texto || "");
-  let d = t.match(/para\s+(\d{9,15})\s*-\s*(.+?)\s+a(?:o|os|s)\s/i)
-    || t.match(/para\s+conta\s+(\d{9,15})\s*,?\s*nome\s*:\s*(.+?)\s+(?:as|às)\s/i)
-    || t.match(/para\s+(\d{9,15})\s*,?\s*nome\s*:\s*(.+?)(?:\.|$)/i);
-  return d ? { numero: d[1], nome: d[2].trim() } : { nome: "Não identificado", numero: "" };
-}
-const dataDoTexto = t => (String(t).match(/\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}.{0,12}?\d{1,2}:\d{2}(?::\d{2})?/) || [])[0] || "";
 
-// ===== 6. SUPABASE =====
-async function supabase(tabela, op = {}) {
-  if (!SUPABASE_URL || !SUPABASE_KEY) throw new Error("Supabase não está configurado.");
-  const r = await fetch(`${SUPABASE_URL}/rest/v1/${tabela}${op.query || ""}`, {
-    method: op.method || "GET",
-    headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json", Prefer: op.prefer || "return=representation" },
-    body: op.body ? JSON.stringify(op.body) : undefined
+  return null;
+}
+
+// ============================================
+// REGISTAR COMPROVATIVO
+// ============================================
+
+async function registarComprovativo(msg, texto, jid) {
+  const dados = analisarComprovativo(texto);
+
+  if (!dados) return false;
+
+  const cliente = numeroDoRemetente(msg);
+
+  if (!cliente) return false;
+
+  const existente = await supabase(
+    "pagamentos",
+    "GET",
+    null,
+    `referencia=eq.${encodeURIComponent(dados.referencia)}&select=id,estado`
+  );
+
+  if (existente.length) {
+    await sockAtual.sendMessage(jid, {
+      text: "⚠️ Este comprovativo já foi enviado anteriormente."
+    });
+    return true;
+  }
+
+  await supabase("pagamentos", "POST", {
+    referencia: dados.referencia,
+    metodo: dados.metodo,
+    valor: dados.valor,
+    nome_destinatario: dados.nome_destinatario,
+    numero_destinatario: dados.numero_destinatario,
+    numero_cliente: cliente,
+    estado: "pendente",
+    comprovativo_original: texto
   });
-  const t = await r.text();
-  let d = []; try { d = t ? JSON.parse(t) : []; } catch { d = t; }
-  if (!r.ok) throw new Error(`Supabase ${r.status}: ${JSON.stringify(d)}`);
-  return d;
-}
-const procurarPagamento = async ref => (await supabase("pagamentos", { query: `?referencia=eq.${encodeURIComponent(ref)}&select=*&limit=1` }))[0] || null;
-const procurarCliente = async n => (await supabase("clientes", { query: `?whatsapp=eq.${encodeURIComponent(n)}&select=*&limit=1` }))[0] || null;
 
-// ===== 7. RECEBER COMPROVATIVO =====
-async function receberComprovativo(msg, jid, numeroCliente, texto) {
-  const anexo = Boolean(msg.message.imageMessage || msg.message.documentMessage);
-  const referencia = referenciaComprovativo(texto, numeroCliente, msg.key.id);
-  const existente = await procurarPagamento(referencia);
-  if (existente) return void (await sock.sendMessage(jid, { text: existente.estado === "aprovado" ? "⚠️ Este comprovativo já foi aprovado." : "⚠️ Este comprovativo já foi recebido e está pendente de verificação." }));
+  const aviso = `╭━━━ NOVO PAGAMENTO ━━━╮
 
-  const valor = extrairValor(texto), metodo = identificarMetodo(texto), dest = identificarDestinatario(texto);
-  if (!anexo && (!valor || metodo === "Não identificado")) {
-    return void (await sock.sendMessage(jid, { text: "⚠️ Não consegui identificar todos os dados do comprovativo.\nEnvia o texto completo da confirmação de pagamento." }));
-  }
-  const nums = [...new Set(texto.match(/\b8[2-7]\d{7}\b/g) || [])];
-  const receber = nums.find(n => n !== dest.numero) || numeroCliente;
+✅ COMPROVATIVO DETECTADO
 
-  try {
-    await supabase("pagamentos", { method: "POST", body: { referencia, metodo, valor, nome_destinatario: dest.nome, numero_destinatario: dest.numero, numero_cliente: numeroCliente, estado: "pendente", comprovativo_original: texto || "Comprovativo enviado como imagem ou documento." } });
-  } catch (e) {
-    if (/duplicate|unique|23505/i.test(e.message)) return void (await sock.sendMessage(jid, { text: "⚠️ Este comprovativo já foi recebido." }));
-    throw e;
-  }
+🔑 Referência: ${dados.referencia}
+💳 Método: ${dados.metodo}
+💰 Valor: ${dados.valor.toFixed(2)} MT
+👤 Destinatário: ${dados.nome_destinatario}
+☎️ Número destino: ${dados.numero_destinatario}
+📱 Cliente: ${cliente}
+⏰ Recebido: ${formatarData()}
 
-  await sock.sendMessage(jid, { text: `✅ Comprovante detectado com sucesso 🇲🇿\n\n🔑 Chave: ${referencia}\n🗂️ Valor: ${valor ? valor.toFixed(2) + " MT" : "a confirmar"}\n🔖 Nome do destinatário: ${dest.nome}\n☎️ Destinatário: ${dest.numero || "—"}\n⏰ Recebido em: ${dataDoTexto(texto) || dataMaputo()}\n🧿 Número a receber: ${receber}\n\n🙏🏽 Obrigado por enviar o comprovativo.` });
+⏳ Estado: AGUARDA APROVAÇÃO
 
-  // Aviso só aos administradores (conversa privada), nunca ao cliente
-  const aviso = `🔔 *NOVO COMPROVATIVO PENDENTE*\n\n👤 Cliente: ${numeroCliente}\n💳 Método: ${metodo}\n💰 Valor: ${valor ? valor.toFixed(2) + " MT" : "a confirmar (ver imagem)"}\n🧿 Número a receber: ${receber}\n🔑 Referência: ${referencia}\n\n⚠️ Confirma o recebimento real antes de aprovar.\nResponde a esta mensagem com:\n.comprar 1GB\nou escreve: .comprar 1GB ${referencia}`;
-  for (const a of ADMIN_NUMEROS) await sock.sendMessage(`${a}@s.whatsapp.net`, { text: aviso }).catch(() => {});
-  console.log("Comprovativo recebido:", referencia, metodo, valor, numeroCliente);
-}
+Para aprovar, responde a esta mensagem com:
+.comprar 1GB
 
-// ===== 8. APROVAR COMPRA =====
-async function aprovarCompra(msg, jid, numeroAdmin, mb, refIndicada = "") {
-  const say = t => sock.sendMessage(jid, { text: t });
-  const ctx = contextoDe(msg) || {};
-  const citado = textoCitado(ctx.quotedMessage);
-  if (!refIndicada && !ctx.quotedMessage) return void (await say("❌ Responde à mensagem do comprovativo (ou da notificação) com .comprar 1GB\nou usa .comprar 1GB REFERENCIA"));
+╰━━━━━━━━━━━━━━━━━━━━╯`;
 
-  let referencia = refIndicada.toUpperCase();
-  if (!referencia && citado) referencia = referenciaComprovativo(citado, "", ctx.stanzaId || "");
-  let pagamento = referencia ? await procurarPagamento(referencia) : null;
+  await sockAtual.sendMessage(jid, { text: aviso });
 
-  if (!pagamento && !refIndicada) {
-    const nc = (citado.match(/Cliente\s*:\s*(\d{9,15})/i) || [])[1] || jidNumero(ctx.participant || "");
-    if (nc) pagamento = (await supabase("pagamentos", { query: `?numero_cliente=eq.${encodeURIComponent(nc)}&estado=eq.pendente&select=*&order=id.desc&limit=1` }))[0] || null;
-  }
-  if (!pagamento) return void (await say("❌ Não encontrei um comprovativo pendente para aprovar."));
-  if (pagamento.estado === "aprovado") return void (await say("⚠️ Este comprovativo já foi aprovado."));
-  if (pagamento.estado !== "pendente") return void (await say("⚠️ Este pagamento não está pendente (estado: " + pagamento.estado + ")."));
-  if (emProcessamento.has(pagamento.id)) return void (await say("⏳ Esta compra já está a ser processada."));
-  emProcessamento.add(pagamento.id);
+  for (const admin of ADMIN_NUMEROS) {
+    if (admin === NUMERO_BOT) continue;
 
-  let reservado = false;
-  try {
-    if ((await supabase("vendas", { query: `?pagamento_id=eq.${pagamento.id}&select=id&limit=1` })).length) return void (await say("⚠️ Este pagamento já tem uma venda registada."));
-    // Reserva atómica: só passa se ainda estiver pendente
-    const r = await supabase("pagamentos", { method: "PATCH", query: `?id=eq.${pagamento.id}&estado=eq.pendente`, body: { estado: "aprovado", aprovado_em: new Date().toISOString(), aprovado_por: numeroAdmin } });
-    if (!r.length) return void (await say("⚠️ Este comprovativo já foi tratado."));
-    reservado = true;
-
-    const num = pagamento.numero_cliente, agora = new Date().toISOString(), valor = Number(pagamento.valor || 0);
-    const ant = await procurarCliente(num);
-    let c;
-    if (ant) {
-      const novo = { total_compras: Number(ant.total_compras || 0) + 1, total_mb: Number(ant.total_mb || 0) + mb, total_gasto: Number(ant.total_gasto || 0) + valor, ultima_compra: agora };
-      c = (await supabase("clientes", { method: "PATCH", query: `?id=eq.${ant.id}`, body: novo }))[0] || { ...ant, ...novo };
-    } else {
-      c = (await supabase("clientes", { method: "POST", body: { whatsapp: num, nome: num, numero_receber: num, total_compras: 1, total_mb: mb, total_gasto: valor, ultima_compra: agora } }))[0];
-    }
-    if (!c?.id) throw new Error("Não foi possível guardar o cliente.");
-    await supabase("vendas", { method: "POST", body: { cliente_id: c.id, pagamento_id: pagamento.id, valor_mt: valor, quantidade_mb: mb, destino: num, estado: "aprovado" } });
-    reservado = false;                                                      // venda gravada: não reverter
-
-    // Estatísticas (se falharem, a confirmação segue na mesma)
-    const totalMB = Number(c.total_mb || 0), totalGasto = Number(c.total_gasto || 0);
-    let hoje = 1, maiorMB = totalMB;
     try {
-      const t = new Date(Date.now() + 2 * 3600e3);                          // Maputo = UTC+2
-      const inicio = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate()) - 2 * 3600e3).toISOString();
-      hoje = (await supabase("pagamentos", { query: `?numero_cliente=eq.${encodeURIComponent(num)}&estado=eq.aprovado&aprovado_em=gte.${encodeURIComponent(inicio)}&select=id` })).length || 1;
-      maiorMB = Number((await supabase("clientes", { query: "?select=total_mb&order=total_mb.desc&limit=1" }))[0]?.total_mb || totalMB);
-    } catch (e) { console.error("Estatísticas:", e.message); }
+      await sockAtual.sendMessage(`${admin}@s.whatsapp.net`, {
+        text: aviso
+      });
+    } catch (e) {
+      console.log("Não foi possível notificar admin:", admin);
+    }
+  }
 
-    const n = limparNumero(num);
-    await sock.sendMessage(jid, { mentions: [`${n}@s.whatsapp.net`], text: `╭┉━─━┈─━┈━─━─━━┉⟐
-┃ ✨ 𝐒𝐓𝐀𝐑𝐋𝐈𝐍𝐊 𝐂𝐎𝐌𝐄𝐑𝐂𝐈𝐀𝐋
+  return true;
+}
+
+// ============================================
+// APROVAR COMPRA
+// ============================================
+
+function textoCitado(msg) {
+  const contexto =
+    msg.message?.extendedTextMessage?.contextInfo ||
+    msg.message?.imageMessage?.contextInfo ||
+    {};
+
+  const citado = contexto.quotedMessage;
+
+  if (!citado) return "";
+
+  return (
+    citado.conversation ||
+    citado.extendedTextMessage?.text ||
+    citado.imageMessage?.caption ||
+    ""
+  );
+}
+
+async function aprovarCompra(msg, jid, comando) {
+  const citado = textoCitado(msg);
+
+  const ref = citado.match(/(?:Referência|Refer[eê]ncia|🔑)\s*:?\s*([A-Z0-9.]+)/i);
+
+  if (!ref) {
+    await sockAtual.sendMessage(jid, {
+      text: "⚠️ Responde diretamente à mensagem do comprovativo ou da notificação administrativa."
+    });
+    return;
+  }
+
+  const referencia = ref[1];
+
+  const mb = encontrarPacote(comando);
+
+  if (!mb) {
+    await sockAtual.sendMessage(jid, {
+      text: "⚠️ Indica o pacote. Exemplo: .comprar 1GB"
+    });
+    return;
+  }
+
+  const pagamentos = await supabase(
+    "pagamentos",
+    "GET",
+    null,
+    `referencia=eq.${encodeURIComponent(referencia)}&select=*`
+  );
+
+  if (!pagamentos.length) {
+    await sockAtual.sendMessage(jid, {
+      text: "❌ Comprovativo não encontrado."
+    });
+    return;
+  }
+
+  const pagamento = pagamentos[0];
+
+  if (pagamento.estado !== "pendente") {
+    await sockAtual.sendMessage(jid, {
+      text: "⚠️ Este comprovativo já foi processado. Estado: " + pagamento.estado
+    });
+    return;
+  }
+
+  const pacote = PREÇOS.find(p => p.mb === mb);
+
+  if (pacote && Number(pagamento.valor) < pacote.valor) {
+    await sockAtual.sendMessage(jid, {
+      text: `⚠️ Atenção: o pacote custa ${pacote.valor} MT, mas o comprovativo indica ${pagamento.valor} MT. Verifica antes de aprovar.`
+    });
+    return;
+  }
+
+  await supabase(
+    "pagamentos",
+    "PATCH",
+    { estado: "processando" },
+    `referencia=eq.${encodeURIComponent(referencia)}&estado=eq.pendente`
+  );
+
+  try {
+    const numero = pagamento.numero_cliente;
+
+    const clientes = await supabase(
+      "clientes",
+      "GET",
+      null,
+      `whatsapp=eq.${encodeURIComponent(numero)}&select=*`
+    );
+
+    let cliente;
+    const nomeWhatsApp = msg.pushName || "Cliente";
+
+    if (clientes.length) {
+      cliente = clientes[0];
+
+      const atualizado = await supabase(
+        "clientes",
+        "PATCH",
+        {
+          nome: cliente.nome || nomeWhatsApp,
+          numero_receber: pagamento.numero_destinatario,
+          total_compras: Number(cliente.total_compras || 0) + 1,
+          total_mb: Number(cliente.total_mb || 0) + mb,
+          total_gasto: Number(cliente.total_gasto || 0) + Number(pagamento.valor),
+          ultima_compra: new Date().toISOString()
+        },
+        `id=eq.${cliente.id}&select=*`
+      );
+
+      cliente = atualizado[0] || cliente;
+    } else {
+      const criado = await supabase("clientes", "POST", {
+        whatsapp: numero,
+        nome: nomeWhatsApp,
+        numero_receber: pagamento.numero_destinatario,
+        total_compras: 1,
+        total_mb: mb,
+        total_gasto: Number(pagamento.valor),
+        criado_em: new Date().toISOString(),
+        ultima_compra: new Date().toISOString()
+      });
+
+      cliente = criado[0];
+    }
+
+    if (!cliente) throw new Error("Não foi possível guardar o cliente.");
+
+    const venda = await supabase("vendas", "POST", {
+      cliente_id: cliente.id,
+      pagamento_id: pagamento.id,
+      valor_mt: Number(pagamento.valor),
+      quantidade_mb: mb,
+      destino: pagamento.numero_destinatario,
+      estado: "aprovada"
+    });
+
+    const vendasHoje = await supabase(
+      "vendas",
+      "GET",
+      null,
+      `cliente_id=eq.${cliente.id}&estado=eq.aprovada&select=id,criado_em`
+    );
+
+    const hoje = dataHoje();
+
+    const comprasHoje = vendasHoje.filter(v => {
+      return String(v.criado_em || "").slice(0, 10) === hoje;
+    }).length;
+
+    const todosClientes = await supabase(
+      "clientes",
+      "GET",
+      null,
+      "select=id,nome,total_mb&order=total_mb.desc&limit=1"
+    );
+
+    const maior = todosClientes[0];
+
+    const totalMB = Number(cliente.total_mb || mb);
+    const totalGasto = Number(cliente.total_gasto || pagamento.valor);
+
+    await supabase(
+      "pagamentos",
+      "PATCH",
+      {
+        estado: "aprovado",
+        aprovado_em: new Date().toISOString(),
+        aprovado_por: numeroDoRemetente(msg)
+      },
+      `referencia=eq.${encodeURIComponent(referencia)}`
+    );
+
+    const resposta = `╭┉━─━┈─━┈━─━─━━┉⟐
+┃ ✨ ʙʟᴇssᴇᴅ ᴄᴏᴍᴇʀᴄɪᴀʟ
 ┃ ✅ ᴄᴏᴍᴘʀᴀ ᴄᴏɴғɪʀᴍᴀᴅᴀ
 ╰┉━─━┈─━┈━─━─━━┉⟐
 
 ╭┉━─━┈─━┈━─━─━━┉⟐
-┃ 👤 ɴᴏᴍᴇ: @${n}
-┃ 🔢 ᴄᴏᴍᴘʀᴀᴅᴏʀ ɴº: ${c.id}
-┃ 🛒 ᴄᴏᴍᴘʀᴀ ᴅᴏ ᴅɪᴀ: ${hoje}ª compra
-┃ 📦 ᴇɴᴛʀᴇɢᴜᴇ: ${mb}MB
-┃ 💰 ᴛᴏᴛᴀʟ ᴅᴇ ᴄᴏᴍᴘʀᴀ: ${formatarGB(totalMB)}
-┃ 🏆 ᴍᴀɪᴏʀ ᴄᴏᴍᴘʀᴀᴅᴏʀ: ${formatarGB(maiorMB)}
-┃ 💵 ᴄᴏʙʀᴀᴅᴏ: ${formatarMT(valor)}
-┃ 💸 ᴛᴏᴛᴀʟ ǫᴜᴇ ɢᴀsᴛᴏᴜ: ${formatarMT(totalGasto)}
+┃ 👤 ɴᴏᴍᴇ: ${cliente.nome || nomeWhatsApp}
+┃ 🔢 ᴄᴏᴍᴘʀᴀᴅᴏʀ ɴº: ${cliente.id}
+┃ 🛒 ᴄᴏᴍᴘʀᴀ ᴅᴏ ᴅɪᴀ: ${comprasHoje}ª compra
+┃ 💰 ᴛᴏᴛᴀʟ ᴅᴇ ᴄᴏᴍᴘʀᴀ: ${formatarVolume(totalMB)}
+┃ 🏆 ᴍᴀɪᴏʀ ᴄᴏᴍᴘʀᴀᴅᴏʀ: ${maior ? formatarVolume(Number(maior.total_mb || 0)) : "—"}
+┃ 💵 ᴄᴏʙʀᴀᴅᴏ: ${Number(pagamento.valor).toFixed(2)}MT
+┃ 💸 ᴛᴏᴛᴀʟ ǫᴜᴇ ɢᴀsᴛᴏᴜ: ${totalGasto.toFixed(2)}MT
 ╰┉━─━┈─━┈━─━─━━┉⟐
 
 ╭┉━─━┈─━┈━─━─━━┉⟐
-┃ ❤️ ᴏʙʀɪɢᴀᴅᴏ ᴘᴇʟᴀ ᴄᴏɴғɪᴀɴᴄ̧ᴀ!
-┃ ✍️ ᴀssɪɴᴀᴅᴏ ᴘᴏʀ:
-┃ 𝐒𝐓𝐀𝐑𝐋𝐈𝐍𝐊 𝐂𝐎𝐌𝐄𝐑𝐂𝐈𝐀𝐋
-╰┉━─━┈─━┈━─━─━━┉⟐` });
-    if (jid !== `${n}@s.whatsapp.net`) await sock.sendMessage(`${n}@s.whatsapp.net`, { text: `✅ *PAGAMENTO CONFIRMADO!*\n\nCompra registada: ${mb} MB.\n\nObrigado por escolher a STARLINK COMERCIAL!` }).catch(() => {});
-    console.log("Compra aprovada:", pagamento.referencia, num, mb, valor);
-  } catch (e) {
-    console.error("Erro ao aprovar compra:", e.message);
-    if (reservado) await supabase("pagamentos", { method: "PATCH", query: `?id=eq.${pagamento.id}`, body: { estado: "pendente", aprovado_em: null, aprovado_por: null } }).catch(() => {});
-    await say("❌ Não foi possível concluir o registo da compra. Verifica os logs do Render e o Supabase antes de tentar de novo.");
-  } finally { emProcessamento.delete(pagamento.id); }
-}
+┃ 🌟 ᴏʙʀɪɢᴀᴅᴏ ᴘᴇʟᴀ ᴄᴏɴғɪᴀɴᴄ̧ᴀ!
+┃ ✍️ ᴀssɪɴᴀᴅᴏ ᴘᴏʀ: Blessed
+┃ 👨‍💼 ᴅʀ ᴅᴀ ᴇᴍᴘʀᴇsᴀ: Blessed Comercial
+╰┉━─━┈─━┈━─━─━━┉⟐`;
 
-// ===== 9. COMANDOS ADMINISTRATIVOS =====
-const adminDoGrupo = (meta, id) => { const p = (meta.participants || []).find(x => jidNumero(x.id) === jidNumero(id) || jidNumero(x.phoneNumber) === jidNumero(id)); return Boolean(p && p.admin); };
+    await sockAtual.sendMessage(jid, { text: resposta });
 
-async function executarAdmin(msg, jid, numero, texto) {
-  const partes = texto.trim().split(/\s+/), cmd = partes[0].toLowerCase();
-  const say = t => sock.sendMessage(jid, { text: t });
+    console.log("Compra aprovada:", referencia, "Cliente:", numero);
 
-  if (cmd === ".ban" || cmd === ".grupo") {
-    if (!isGrupo(jid)) return void (await say("Este comando só funciona dentro de um grupo."));
-    const acao = (partes[1] || "").toLowerCase();
-    if (cmd === ".grupo" && acao !== "f" && acao !== "a") return void (await say("Usa .grupo f para fechar ou .grupo a para abrir."));
-    try {
-      const meta = await sock.groupMetadata(jid);
-      if (!adminDoGrupo(meta, numero)) return;
-      if (!adminDoGrupo(meta, sock.user?.id || NUMERO_BOT)) return void (await say("❌ Preciso de ser administrador do grupo."));
-      if (cmd === ".grupo") {
-        await sock.groupSettingUpdate(jid, acao === "f" ? "announcement" : "not_announcement");
-        return void (await say(acao === "f" ? "🔒 Grupo fechado. Apenas administradores podem enviar mensagens." : "🔓 Grupo aberto. Todos podem enviar mensagens."));
-      }
-      const ctx = contextoDe(msg) || {};
-      const alvo = ctx.mentionedJid?.[0] || ctx.participant;
-      if (!alvo) return void (await say("Responde à mensagem do membro (ou menciona-o) com .ban"));
-      if (jidNumero(alvo) === NUMERO_BOT || adminDoGrupo(meta, alvo)) return void (await say("⚠️ Não posso remover administradores."));
-      await sock.groupParticipantsUpdate(jid, [alvo], "remove");
-      await say(`🚫 O membro ${jidNumero(alvo)} foi removido do grupo.`);
-    } catch (e) { console.error("Erro no grupo:", e.message); await say("❌ Não foi possível executar o comando no grupo."); }
-    return;
-  }
-  if (cmd === ".compra" || cmd === ".comprar") {
-    const mb = converterQuantidade(partes[1]);
-    if (!mb) return void (await say("Usa, por exemplo: .comprar 1GB ou .comprar 400MB"));
-    return void (await aprovarCompra(msg, jid, numero, mb, partes[2] || ""));
-  }
-  if (cmd === ".clientes") {
-    const cs = await supabase("clientes", { query: "?select=*&order=total_gasto.desc&limit=50" });
-    if (!cs.length) return void (await say("Ainda não existem clientes registados."));
-    return void (await say("*📋 CLIENTES*\n\n" + cs.map((c, i) => `${i + 1}. ${c.whatsapp}\nCompras: ${c.total_compras}\nInternet: ${c.total_mb} MB\nGasto: ${formatarMT(c.total_gasto)}`).join("\n\n")));
-  }
-  if (cmd === ".vip") {
-    const cs = await supabase("clientes", { query: `?total_mb=gte.${VIP_MB}&select=*&order=total_mb.desc` });
-    if (!cs.length) return void (await say("Ainda não existem clientes VIP."));
-    return void (await say("*⭐ CLIENTES VIP — 5 GB OU MAIS*\n\n" + cs.map((c, i) => `${i + 1}. ⭐ ${c.whatsapp} — ${c.total_mb} MB`).join("\n")));
-  }
-  if (cmd === ".relatorio") {
-    const ps = await supabase("pagamentos", { query: "?estado=eq.aprovado&select=valor&limit=1000" });
-    const vs = await supabase("vendas", { query: "?estado=eq.aprovado&select=quantidade_mb&limit=1000" });
-    const cs = await supabase("clientes", { query: "?select=id&limit=1000" });
-    return void (await say(`📊 *RELATÓRIO STARLINK COMERCIAL*\n\nClientes: ${cs.length}\nVendas aprovadas: ${vs.length}\nInternet vendida: ${vs.reduce((s, v) => s + Number(v.quantidade_mb || 0), 0)} MB\nTotal recebido: ${formatarMT(ps.reduce((s, p) => s + Number(p.valor || 0), 0))}`));
+  } catch (erro) {
+    console.error("Erro ao aprovar compra:", erro);
+
+    await supabase(
+      "pagamentos",
+      "PATCH",
+      { estado: "pendente" },
+      `referencia=eq.${encodeURIComponent(referencia)}&estado=eq.processando`
+    );
+
+    await sockAtual.sendMessage(jid, {
+      text: "❌ Não foi possível concluir o registo da compra. Verifica os logs e o Supabase antes de tentar novamente."
+    });
   }
 }
 
-// ===== 10. PROCESSAR MENSAGENS =====
-async function processar(msg) {
-  if (!msg.message) return;
+// ============================================
+// COMANDOS ADMINISTRATIVOS
+// ============================================
+
+async function comandoAdmin(msg, jid, texto) {
+  const numero = numeroDoRemetente(msg);
+
+  if (!ehAdmin(numero)) return false;
+
+  const comando = texto.trim();
+  const lower = comando.toLowerCase();
+
+  if (lower.startsWith(".comprar ") || lower.startsWith(".compra ")) {
+    await aprovarCompra(msg, jid, comando);
+    return true;
+  }
+
+  if (lower === ".grupo f" || lower === ".grupo a") {
+    if (!obterGrupo(msg)) return true;
+
+    const metadata = await sockAtual.groupMetadata(jid);
+
+    const botJid = sockAtual.user?.id?.split(":")[0] || "";
+    const botNumero = normalizarNumero(botJid.split("@")[0]);
+
+    const botParticipante = metadata.participants.find(p => {
+      return normalizarNumero((p.id || "").split("@")[0]) === botNumero;
+    });
+
+    if (!botParticipante?.admin) {
+      await sockAtual.sendMessage(jid, {
+        text: "⚠️ O bot precisa ser administrador do grupo."
+      });
+      return true;
+    }
+
+    await sockAtual.groupSettingUpdate(
+      jid,
+      lower === ".grupo f" ? "announcement" : "not_announcement"
+    );
+
+    await sockAtual.sendMessage(jid, {
+      text: lower === ".grupo f"
+        ? "🔒 Grupo fechado. Apenas administradores podem enviar mensagens."
+        : "🔓 Grupo aberto. Todos podem enviar mensagens."
+    });
+
+    return true;
+  }
+
+  if (lower === ".ban") {
+    const contexto = msg.message?.extendedTextMessage?.contextInfo;
+    const alvo = contexto?.participant;
+
+    if (!obterGrupo(msg) || !alvo) {
+      await sockAtual.sendMessage(jid, {
+        text: "⚠️ Responde à mensagem do membro que desejas banir com .ban"
+      });
+      return true;
+    }
+
+    const metadata = await sockAtual.groupMetadata(jid);
+    const botNumero = normalizarNumero((sockAtual.user?.id || "").split("@")[0]);
+
+    const botParticipante = metadata.participants.find(p =>
+      normalizarNumero((p.id || "").split("@")[0]) === botNumero
+    );
+
+    if (!botParticipante?.admin) {
+      await sockAtual.sendMessage(jid, {
+        text: "⚠️ O bot precisa ser administrador para banir membros."
+      });
+      return true;
+    }
+
+    await sockAtual.groupParticipantsUpdate(jid, [alvo], "remove");
+    await sockAtual.sendMessage(jid, { text: "✅ Membro removido do grupo." });
+
+    return true;
+  }
+
+  if (lower === ".clientes") {
+    const clientes = await supabase(
+      "clientes",
+      "GET",
+      null,
+      "select=id,nome,whatsapp,total_compras,total_mb,total_gasto&order=total_compras.desc&limit=50"
+    );
+
+    const linhas = clientes.map(c =>
+      `👤 ${c.nome || "Cliente"}\n📱 ${c.whatsapp}\n🛒 ${c.total_compras} compras\n📦 ${formatarVolume(Number(c.total_mb || 0))}\n`
+    );
+
+    await sockAtual.sendMessage(jid, {
+      text: `📋 CLIENTES REGISTADOS\n\n${linhas.join("\n") || "Sem clientes registados."}`
+    });
+
+    return true;
+  }
+
+  if (lower === ".vip") {
+    const clientes = await supabase(
+      "clientes",
+      "GET",
+      null,
+      "select=nome,whatsapp,total_mb&total_mb=gte.5120&order=total_mb.desc"
+    );
+
+    const linhas = clientes.map(c =>
+      `🏆 ${c.nome || "Cliente"} — ${formatarVolume(Number(c.total_mb || 0))}`
+    );
+
+    await sockAtual.sendMessage(jid, {
+      text: `⭐ CLIENTES VIP (5GB OU MAIS)\n\n${linhas.join("\n") || "Ainda não existem clientes VIP."}`
+    });
+
+    return true;
+  }
+
+  if (lower === ".relatorio") {
+    const vendas = await supabase(
+      "vendas",
+      "GET",
+      null,
+      "select=valor_mt,quantidade_mb,criado_em&estado=eq.aprovada"
+    );
+
+    const hoje = dataHoje();
+
+    const doDia = vendas.filter(v =>
+      String(v.criado_em || "").slice(0, 10) === hoje
+    );
+
+    const totalMT = doDia.reduce((s, v) => s + Number(v.valor_mt || 0), 0);
+    const totalMB = doDia.reduce((s, v) => s + Number(v.quantidade_mb || 0), 0);
+
+    await sockAtual.sendMessage(jid, {
+      text: `📊 RELATÓRIO DIÁRIO\n\n📅 ${hoje}\n🛒 Vendas: ${doDia.length}\n💰 Total: ${totalMT.toFixed(2)} MT\n📦 Internet vendida: ${formatarVolume(totalMB)}`
+    });
+
+    return true;
+  }
+
+  return false;
+}
+
+// ============================================
+// PROCESSAR MENSAGENS
+// ============================================
+
+async function processarMensagem(msg) {
+  if (!msg.message || msg.key.fromMe) return;
+
   const jid = msg.key.remoteJid;
-  if (!jid || jid === "status@broadcast") return;
-  const fromMe = Boolean(msg.key.fromMe);
+  if (!jid) return;
+
   const texto = extrairTexto(msg);
-  const numero = fromMe ? NUMERO_BOT : jidNumero(msg.key.participantAlt || msg.key.participant || (jid.endsWith("@lid") ? msg.key.remoteJidAlt : "") || jid);
-  const cmd = texto.trim().toLowerCase();
+  if (!texto) return;
 
-  if (cmd === "tabela") return void (await sock.sendMessage(jid, { text: TABELA }));
-  if (cmd === "pagamento") return void (await sock.sendMessage(jid, { text: PAGAMENTO }));
+  const comando = texto.trim().toLowerCase();
 
-  if (texto.startsWith(".")) {
-    if (!isAdmin(numero)) return;                                           // ignora quem não é admin
-    try { await executarAdmin(msg, jid, numero, texto); }
-    catch (e) { console.error("Erro no comando:", e.message); await sock.sendMessage(jid, { text: "❌ Erro ao executar o comando. Vê os logs do Render." }); }
-    return;
-  }
+  try {
+    // Clientes só têm acesso a estes dois comandos
+    if (comando === "tabela") {
+      await sockAtual.sendMessage(jid, {
+        text: textoTabela()
+      }, { quoted: msg });
+      return;
+    }
 
-  if (fromMe) return;
-  const m = msg.message;
-  const anexo = Boolean(m.imageMessage || m.documentMessage);
-  if (pareceComprovativo(texto) || (anexo && !isGrupo(jid))) {
-    try { await receberComprovativo(msg, jid, numero, texto); }
-    catch (e) { console.error("Erro ao guardar comprovativo:", e.message); await sock.sendMessage(jid, { text: "❌ Não consegui registar o comprovativo. Tenta novamente mais tarde." }); }
+    if (comando === "pagamento") {
+      await sockAtual.sendMessage(jid, {
+        text: textoPagamento()
+      }, { quoted: msg });
+      return;
+    }
+
+    // Comandos administrativos
+    if (await comandoAdmin(msg, jid, texto)) return;
+
+    // Comprovativos
+    const processado = await registarComprovativo(msg, texto, jid);
+
+    if (processado) return;
+
+  } catch (erro) {
+    console.error("Erro ao processar mensagem:", erro);
+
+    try {
+      await sockAtual.sendMessage(jid, {
+        text: "⚠️ Ocorreu um erro ao processar a mensagem. Contacta o administrador."
+      });
+    } catch (_) {}
   }
 }
-const pareceComprovativo = t => /confirmado|transferiste|mpesa|m-pesa|e-mola|emola|\b(?:DL|PP)[0-9A-Z.]{5,}\b/i.test(String(t || ""));
 
-// ===== 11. LIGAÇÃO AO WHATSAPP =====
-function reiniciar(ms) { if (agendado) return; agendado = true; setTimeout(() => { agendado = false; iniciar().ca
+// ============================================
+// LIGAÇÃO WHATSAPP
+// ============================================
+
+async function
