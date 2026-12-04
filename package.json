@@ -1,14 +1,9 @@
-
 {
-  "name": "starlink-comercial-bot",
-  "version": "3.1.0",
+  "name": "starlink-bot",
+  "version": "3.0.0",
   "main": "index.js",
-  "scripts": {
-    "start": "node index.js"
-  },
-  "engines": {
-    "node": "20.x"
-  },
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=20" },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.0",
     "pino": "^9.0.0"
